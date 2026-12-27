@@ -162,6 +162,11 @@ final class BrightnessService: ObservableObject {
         var extendedDimming = false
         var lastDDCValue: UInt16?
         var chipAddress: UInt32
+
+        /// Only the built-in panel extends a system route.
+        var dimmingFloors: BrightnessSupport.ExtendedDimmingFloors {
+            method == .system ? .builtInPanel : .monitor
+        }
     }
 
     private let deferredRestoration = BrightnessSupport.DeferredDisplayRestoration()
@@ -719,6 +724,8 @@ final class BrightnessService: ObservableObject {
         removeWakeObservers()
         rebuildDebounce?.cancel()
         rebuildDebounce = nil
+        pictureWatch?.invalidate()
+        pictureWatch = nil
         stateLock.lock()
         rebuildingTopology = nil
         routes = [:]
@@ -1453,8 +1460,13 @@ final class BrightnessService: ObservableObject {
         }
         let keyStep = self.keyStep
         let wantsFinerSteps = keyStep != .standard
+        // The system's keys stop at its own minimum, so the panel's extra
+        // dimming is only reachable from them through this app.
+        let extendsPanel = stateLock.withLock {
+            routes.values.contains { $0.method == .system && $0.extendedDimming }
+        }
         let wanted = SessionActivitySupport.tapShouldRun(
-            featureWanted: (running && (wantsKeyRouting || wantsBrightnessOSD || wantsFinerSteps))
+            featureWanted: (running && (wantsKeyRouting || wantsBrightnessOSD || wantsFinerSteps || extendsPanel))
                 || wantsKeyboardLight,
             accessibilityGranted: AXIsProcessTrusted(),
             sessionIsActive: SessionActivity.shared.isActive)
@@ -1463,9 +1475,10 @@ final class BrightnessService: ObservableObject {
         // keystroke tap is only earned when this app answers a brightness key
         // instead of the system: the pointer decides the target, an overlay
         // or the island stands in for the system's own, or a finer step.
-        if wanted, running, BrightnessSupport.answersPlainBrightnessKeys(followsPointer: wantsKeyRouting,
-                                                                          overlayReplacesNative: wantsBrightnessOSD,
-                                                                          finerSteps: wantsFinerSteps) {
+        if wanted, running, extendsPanel
+            || BrightnessSupport.answersPlainBrightnessKeys(followsPointer: wantsKeyRouting,
+                                                            overlayReplacesNative: wantsBrightnessOSD,
+                                                            finerSteps: wantsFinerSteps) {
             let hotKeys = UserDefaults(suiteName: "com.apple.symbolichotkeys")?
                 .dictionary(forKey: "AppleSymbolicHotKeys")
             let adjusts = BrightnessSupport.functionKeysAdjustBrightness(symbolicHotKeys: hotKeys)
@@ -1737,7 +1750,8 @@ final class BrightnessService: ObservableObject {
                 followsPointer: followsPointer,
                 displayIsBuiltIn: CGDisplayIsBuiltin(displayID) != 0,
                 overlayReplacesNative: overlayReplacesNative
-            ), BrightnessBridge.setBrightness != nil else {
+            ) || ownsExtendedPanelStep(displayID, increase: press.delta > 0),
+                  BrightnessBridge.setBrightness != nil else {
                 return leaveToSystem()
             }
         }
@@ -1991,6 +2005,10 @@ final class BrightnessService: ObservableObject {
             // With pointer routing off, keep the native target. In clamshell
             // mode this can be a system-managed external display.
             displayID = systemTarget.id
+        } else if let systemTarget = systemKeyTarget,
+                  ownsExtendedPanelStep(systemTarget.id, increase: increases) {
+            // The panel's extra dimming starts where the system's keys stop.
+            displayID = systemTarget.id
         } else {
             return leaveToSystem()
         }
@@ -2014,7 +2032,8 @@ final class BrightnessService: ObservableObject {
                 followsPointer: followsPointer,
                 displayIsBuiltIn: isBuiltIn,
                 overlayReplacesNative: wantsBrightnessOSD && brightnessOSDSupported
-            ), BrightnessBridge.setBrightness != nil else {
+            ) || ownsExtendedPanelStep(displayID, increase: increases),
+                  BrightnessBridge.setBrightness != nil else {
                 // The built-in panel keeps the system's native brightness
                 // handling and animation unless the overlay replaces it.
                 return leaveToSystem()
@@ -2045,6 +2064,8 @@ final class BrightnessService: ObservableObject {
         stateLock.lock()
         let queued = pendingLevels[id]?.value
         let requested = systemWritesInFlight[id]
+        let floors = routes[id].flatMap { $0.extendedDimming ? $0.dimmingFloors : nil }
+        let picture = lastApplied[id]
         stateLock.unlock()
         if let queued { return queued }
         if let requested { return requested }
@@ -2053,9 +2074,72 @@ final class BrightnessService: ObservableObject {
         var live: Float = -1
         if CGDisplayIsAsleep(id) == 0, let read = BrightnessBridge.getBrightness,
            read(id, &live) == 0, live >= 0, live <= 1 {
-            return Double(live)
+            // An extended route's slider is not the backlight's own scale.
+            guard let floors else { return Double(live) }
+            return BrightnessSupport.extendedDimmingLevel(
+                hardware: Double(live),
+                remembered: picture.map { BrightnessSupport.extendedDimmingLevel(picture: $0, floors: floors) },
+                pictureDimmed: picture != nil, floors: floors)
         }
         return fallback
+    }
+
+    /// Whether this press on the built-in panel belongs to its extra dimming
+    /// rather than to the system. Takes only the state lock, so both key taps
+    /// can ask from their own threads.
+    private func ownsExtendedPanelStep(_ id: CGDirectDisplayID, increase: Bool) -> Bool {
+        guard stateLock.withLock({ routes[id].map { $0.method == .system && $0.extendedDimming } ?? false }),
+              BrightnessBridge.setBrightness != nil,
+              let level = currentSystemBrightness(for: id, fallback: nil) else { return false }
+        return BrightnessSupport.extendedDimmingOwnsKey(level: level, increase: increase)
+    }
+
+    // MARK: - Dimmed picture watch
+
+    /// Runs only while the built-in panel's picture is dimmed. Main thread only.
+    private var pictureWatch: Timer?
+
+    private func dimmedPanelRoutes() -> [CGDirectDisplayID: BrightnessSupport.ExtendedDimmingFloors] {
+        stateLock.withLock {
+            routes.filter { $0.value.method == .system && $0.value.extendedDimming && lastApplied[$0.key] != nil }
+                .mapValues(\.dimmingFloors)
+        }
+    }
+
+    private func syncPictureWatch() {
+        guard running, !dimmedPanelRoutes().isEmpty else {
+            pictureWatch?.invalidate()
+            pictureWatch = nil
+            return
+        }
+        guard pictureWatch == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            self?.releasePictureIfBacklightMoved()
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        pictureWatch = timer
+    }
+
+    /// The system keeps its own ways to move this backlight: its keys, its
+    /// slider and the ambient light sensor. Once one of them lifts it off the
+    /// floor the dimmed picture no longer sits below anything, so the slider
+    /// follows the backlight and the picture goes back with it.
+    private func releasePictureIfBacklightMoved() {
+        defer { syncPictureWatch() }
+        guard running, !displayPowerIsSuspended else { return }
+        for (id, floors) in dimmedPanelRoutes() {
+            let busy = stateLock.withLock { pendingLevels[id] != nil || systemWritesInFlight[id] != nil }
+            var live: Float = -1
+            guard !busy, CGDisplayIsAsleep(id) == 0, let read = BrightnessBridge.getBrightness,
+                  read(id, &live) == 0, live >= 0, live <= 1,
+                  BrightnessSupport.backlightLeftDimmingFloor(hardware: Double(live), floors: floors)
+            else { continue }
+            let level = BrightnessSupport.extendedDimmingLevel(hardware: Double(live), remembered: nil,
+                                                               pictureDimmed: false, floors: floors)
+            Self.log.log("display \(id) backlight left the dimming floor at \(live); restoring its picture")
+            setBrightness(level, for: id, announces: false)
+        }
     }
 
     // MARK: - Screen changes
@@ -2393,6 +2477,7 @@ final class BrightnessService: ObservableObject {
         var externalNames: [(id: UInt32, name: String)] = []
         var virtualIDs = Set<CGDirectDisplayID>()
         var systemResponses: [CGDirectDisplayID: Bool] = [:]
+        var panelIndices: [Int] = []
 
         for id in onlineIDs {
             guard let fingerprint = identities[id] else { continue }
@@ -2444,10 +2529,17 @@ final class BrightnessService: ObservableObject {
                 // from that nothing (issue #370).
                 let remembered = memory.level(for: id, fingerprint: fingerprint)
                 let trusted = asleep ? (remembered ?? Double(level)) : Double(level)
+                // The panel's dimming choice is keyed like a monitor's, by a
+                // path of its own. Its extra range is added further down,
+                // once the gamma curves left from before are sorted out.
+                let dimmingPath = isBuiltIn ? BrightnessSupport.builtInDimmingPath : nil
+                if dimmingPath != nil { panelIndices.append(built.count) }
                 built.append(BrightnessDisplay(id: id, name: name, isBuiltIn: isBuiltIn,
                                                method: .system, isActive: true,
-                                               brightness: trusted, readable: !asleep))
+                                               brightness: trusted, readable: !asleep,
+                                               canChooseDimming: dimmingPath != nil))
                 newRoutes[id] = Route(fingerprint: fingerprint, method: .system, service: nil, maximum: 100,
+                                      ddcPathKey: dimmingPath,
                                       chipAddress: BrightnessSupport.chipAddress)
                 if !isBuiltIn { systemResponses[id] = true }
                 if !asleep { readings[id] = Double(level) }
@@ -2712,6 +2804,33 @@ final class BrightnessService: ObservableObject {
             }
         }
 
+        // The built-in panel has no monitor minimum to go below, only the
+        // system's. The same lower part of the slider holds its backlight on
+        // the floor and scales the picture, and a dim this app applied comes
+        // back with the route, as it does for a monitor.
+        for index in panelIndices where extendedDimmingPaths().contains(BrightnessSupport.builtInDimmingPath) {
+            let id = built[index].id
+            guard let fingerprint = identities[id], fingerprint == Self.displayFingerprint(id),
+                  let route = newRoutes[id], route.method == .system else { continue }
+            extendedDimmingIDs.insert(id)
+            captureGammaBaselineIfNeeded(id)
+            guard gammaBaselines[id]?.fingerprint == fingerprint else { continue }
+            let floors = route.dimmingFloors
+            let dimmed = dimmedDisplays.contains(id)
+            let remembered = stateLock.withLock { lastApplied[id] }.map {
+                BrightnessSupport.extendedDimmingLevel(picture: $0, floors: floors)
+            }
+            let level = BrightnessSupport.extendedDimmingLevel(
+                hardware: built[index].brightness, remembered: remembered,
+                pictureDimmed: dimmed, floors: floors)
+            let picture = BrightnessSupport.extendedDimmingComponents(for: level, floors: floors).picture
+            if picture < 0.999 || dimmed {
+                _ = applySoftwareDim(id, value: picture)
+            }
+            built[index].brightness = level
+            newRoutes[id]?.extendedDimming = true
+        }
+
         // Software route for everything left over: capture the display's
         // clean gamma curve and put back a dim this app applied itself
         // (reconfigurations and wake reset gamma behind our back).
@@ -2898,6 +3017,7 @@ final class BrightnessService: ObservableObject {
             self.refreshKeyboardLight()
             AppVolumeMixer.shared.refreshMonitorOutput()
             self.syncKeyTap()
+            self.syncPictureWatch()
         }
     }
 
@@ -2942,6 +3062,11 @@ final class BrightnessService: ObservableObject {
             var writeSucceeded = false
             switch route.method {
             case .system:
+                if route.extendedDimming {
+                    writeSucceeded = writeExtendedSystemBrightness(value, to: id, route: route,
+                                                                   smooth: pending.smooth)
+                    break
+                }
                 writeSucceeded = Self.writeSystemBrightness(value, to: id, smooth: pending.smooth)
             case .ddc:
                 guard let service = route.service else { continue }
@@ -2972,7 +3097,9 @@ final class BrightnessService: ObservableObject {
                 if writeSucceeded, route.method != .software, routes[id]?.target == pending.target,
                    route.fingerprint == Self.displayFingerprint(id) {
                     let hardware = route.extendedDimming
-                        ? BrightnessSupport.extendedDimmingComponents(for: value).hardware : value
+                        ? BrightnessSupport.extendedDimmingComponents(
+                            for: value, floors: route.dimmingFloors).hardware
+                        : value
                     backlights.record(hardware, for: id, fingerprint: route.fingerprint)
                 }
             }
@@ -3036,6 +3163,24 @@ final class BrightnessService: ObservableObject {
             stateLock.unlock()
         }
         return components.picture >= 0.999 || applySoftwareDim(id, value: components.picture)
+    }
+
+    /// The built-in panel's version of the same split. Its backlight rests on
+    /// the floor instead of at zero, where the system switches it off, and the
+    /// picture comes back before a brighter backlight for the same reason as
+    /// on a monitor.
+    private func writeExtendedSystemBrightness(_ value: Double, to id: CGDirectDisplayID,
+                                               route: Route, smooth: Bool) -> Bool {
+        let components = BrightnessSupport.extendedDimmingComponents(for: value,
+                                                                     floors: route.dimmingFloors)
+        if components.picture >= 0.999, dimmedDisplays.contains(id),
+           !applySoftwareDim(id, value: 1) { return false }
+        guard Self.writeSystemBrightness(components.hardware, to: id, smooth: smooth) else { return false }
+        guard components.picture < 0.999 else { return true }
+        guard applySoftwareDim(id, value: components.picture) else { return false }
+        // The system can still move this backlight on its own.
+        DispatchQueue.main.async { [weak self] in self?.syncPictureWatch() }
+        return true
     }
 
     private func writeDDCLuminance(_ value: UInt16, to id: CGDirectDisplayID,

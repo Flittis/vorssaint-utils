@@ -39,7 +39,7 @@ enum SoftwareDimmingRouteContract {
 
     /// The display as a row sees it. A monitor behind a converter is active,
     /// external, routed over DDC and answers no reads.
-    enum Method { case ddc, software }
+    enum Method { case system, ddc, software }
     struct Display {
         var id: CGDirectDisplayID = 7
         var isActive = true
@@ -209,7 +209,16 @@ enum SoftwareDimmingRouteTests {
         row.display.canChooseDimming = true
         row.display.readable = false
         row.display.isBuiltIn = true
-        expect(!row.offered, "the built-in display never routes over DDC, so it is never asked about")
+        expect(!row.offered, "the built-in display never routes over DDC, so it is never asked about that")
+        row.display.method = .system
+        expect(row.offered, "the built-in display offers dimming below the system's minimum in Settings")
+        row.compact = true
+        expect(row.offered, "the compact panel offers the built-in display's extra dimming before it is on")
+        row.chosen = true
+        expect(row.offered, "and keeps it once it is on, so it can be turned off there")
+        row.chosen = false
+        row.compact = false
+        row.display.method = .ddc
         row.display.isBuiltIn = false
         row.display.isActive = false
         expect(!row.offered, "a display that is switched off has nothing to dim")

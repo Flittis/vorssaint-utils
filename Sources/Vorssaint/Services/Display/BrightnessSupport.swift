@@ -1263,20 +1263,74 @@ enum BrightnessSupport {
     /// monitor has reached its own minimum. The rest keeps using its backlight.
     static let extendedDimmingRange = 0.25
 
-    static func extendedDimmingComponents(for brightness: Double) -> (hardware: Double, picture: Double) {
-        let level = min(max(brightness, 0), 1)
-        if level < extendedDimmingRange {
-            return (0, level / extendedDimmingRange)
-        }
-        return ((level - extendedDimmingRange) / (1 - extendedDimmingRange), 1)
+    /// Where the extended range stops. A monitor takes its backlight to zero
+    /// and its picture to black, because another screen or its own buttons
+    /// can always bring it back. The built-in panel has neither: its
+    /// backlight switches off at zero, and a black picture on the only
+    /// screen leaves nothing to find the slider with. So it holds the
+    /// system's own finest step above off and keeps a tenth of its picture.
+    struct ExtendedDimmingFloors: Equatable {
+        var hardware = 0.0
+        var picture = 0.0
+        /// How far above the floor a reading still counts as resting on it.
+        var tolerance = 0.001
+
+        static let monitor = ExtendedDimmingFloors()
+        static let builtInPanel = ExtendedDimmingFloors(hardware: 1.0 / 64, picture: 0.1,
+                                                        tolerance: 0.006)
     }
 
-    static func extendedDimmingLevel(hardware: Double, remembered: Double?, pictureDimmed: Bool) -> Double {
-        let physical = extendedDimmingRange
-            + min(max(hardware, 0), 1) * (1 - extendedDimmingRange)
-        guard pictureDimmed, hardware <= 0.001, let remembered,
+    /// The built-in panel has no connection to key its dimming choice by, and
+    /// there is only ever one of it.
+    static let builtInDimmingPath = "builtin-panel"
+
+    static func extendedDimmingComponents(for brightness: Double,
+                                          floors: ExtendedDimmingFloors = .monitor)
+        -> (hardware: Double, picture: Double) {
+        let level = min(max(brightness, 0), 1)
+        if level < extendedDimmingRange {
+            return (floors.hardware,
+                    floors.picture + level / extendedDimmingRange * (1 - floors.picture))
+        }
+        return (floors.hardware
+                    + (level - extendedDimmingRange) / (1 - extendedDimmingRange) * (1 - floors.hardware),
+                1)
+    }
+
+    static func extendedDimmingLevel(hardware: Double, remembered: Double?, pictureDimmed: Bool,
+                                     floors: ExtendedDimmingFloors = .monitor) -> Double {
+        let backlight = (min(max(hardware, floors.hardware), 1) - floors.hardware) / (1 - floors.hardware)
+        let physical = extendedDimmingRange + backlight * (1 - extendedDimmingRange)
+        guard pictureDimmed, hardware <= floors.hardware + floors.tolerance, let remembered,
               remembered < extendedDimmingRange else { return physical }
         return min(max(remembered, 0), extendedDimmingRange)
+    }
+
+    /// The slider level behind a picture factor this app applied.
+    static func extendedDimmingLevel(picture: Double,
+                                     floors: ExtendedDimmingFloors = .monitor) -> Double {
+        let share = (picture - floors.picture) / (1 - floors.picture)
+        return min(max(share, 0), 1) * extendedDimmingRange
+    }
+
+    /// Whether the system moved the backlight off the floor behind a dimmed
+    /// picture: its own keys, its slider or the ambient light sensor. The
+    /// picture then goes back, so the screen is never dark at a backlight
+    /// the slider cannot explain.
+    static func backlightLeftDimmingFloor(hardware: Double, floors: ExtendedDimmingFloors) -> Bool {
+        hardware > floors.hardware + floors.tolerance
+    }
+
+    /// Whether a brightness key on the built-in panel is stepped here instead
+    /// of left to the system. Above the extended range the system keeps its
+    /// own keys, animation and feedback. This app takes the press that would
+    /// switch the backlight off, and every press while the picture is dimmed.
+    static func extendedDimmingOwnsKey(level: Double, increase: Bool,
+                                       floors: ExtendedDimmingFloors = .builtInPanel) -> Bool {
+        if increase { return level < extendedDimmingRange - 0.001 }
+        let lastNativeStep = extendedDimmingLevel(hardware: brightnessKeyStep, remembered: nil,
+                                                  pictureDimmed: false, floors: floors)
+        return level <= lastNativeStep + 0.001
     }
 
     // MARK: - Display to service matching

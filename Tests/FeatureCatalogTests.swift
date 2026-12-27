@@ -2777,6 +2777,44 @@ enum FeatureCatalogTests {
                 && BrightnessSupport.extendedDimmingLevel(hardware: 0.5, remembered: 0.1,
                                                              pictureDimmed: true) == 0.625,
                "a rebuild keeps only an app-applied picture dim and honors a changed hardware level")
+        let panel = BrightnessSupport.ExtendedDimmingFloors.builtInPanel
+        let panelDarkest = BrightnessSupport.extendedDimmingComponents(for: 0, floors: panel)
+        let panelMinimum = BrightnessSupport.extendedDimmingComponents(for: minimum, floors: panel)
+        let panelFull = BrightnessSupport.extendedDimmingComponents(for: 1, floors: panel)
+        suite.expect(panelDarkest.hardware > 0 && panelDarkest.picture == 0.1
+                && panelMinimum.hardware == panelDarkest.hardware && panelMinimum.picture == 1
+                && panelFull.hardware == 1 && panelFull.picture == 1,
+               "the built-in panel keeps its backlight on and a tenth of its picture at the bottom of the slider")
+        let panelMidway = BrightnessSupport.extendedDimmingComponents(for: minimum / 2, floors: panel)
+        suite.expect(abs(panelMidway.picture - 0.55) < 1e-9
+                && abs(BrightnessSupport.extendedDimmingLevel(picture: panelMidway.picture, floors: panel)
+                       - minimum / 2) < 1e-9
+                && BrightnessSupport.extendedDimmingLevel(picture: 0.5) == minimum / 2,
+               "a picture factor maps back to the slider level that applied it")
+        suite.expect(BrightnessSupport.extendedDimmingLevel(hardware: panel.hardware, remembered: 0.1,
+                                                              pictureDimmed: true, floors: panel) == 0.1
+                && BrightnessSupport.extendedDimmingLevel(hardware: 0, remembered: nil,
+                                                             pictureDimmed: false, floors: panel) == minimum
+                && BrightnessSupport.extendedDimmingLevel(hardware: 1, remembered: 0.1,
+                                                             pictureDimmed: true, floors: panel) == 1
+                && abs(BrightnessSupport.extendedDimmingComponents(
+                    for: BrightnessSupport.extendedDimmingLevel(hardware: 0.5, remembered: nil,
+                                                                pictureDimmed: false, floors: panel),
+                    floors: panel).hardware - 0.5) < 1e-9,
+               "the panel's slider follows its backlight above the floor and its picture on it")
+        suite.expect(!BrightnessSupport.backlightLeftDimmingFloor(hardware: panel.hardware + 0.004, floors: panel)
+                && !BrightnessSupport.backlightLeftDimmingFloor(hardware: 0, floors: panel)
+                && BrightnessSupport.backlightLeftDimmingFloor(hardware: 2.0 / 64, floors: panel),
+               "only a backlight the system lifted off the floor gives the picture back")
+        let lastNative = BrightnessSupport.extendedDimmingLevel(
+            hardware: BrightnessSupport.brightnessKeyStep, remembered: nil, pictureDimmed: false, floors: panel)
+        suite.expect(BrightnessSupport.extendedDimmingOwnsKey(level: lastNative, increase: false)
+                && BrightnessSupport.extendedDimmingOwnsKey(level: 0.1, increase: false)
+                && !BrightnessSupport.extendedDimmingOwnsKey(level: 0.5, increase: false)
+                && BrightnessSupport.extendedDimmingOwnsKey(level: 0.1, increase: true)
+                && !BrightnessSupport.extendedDimmingOwnsKey(level: minimum, increase: true)
+                && !BrightnessSupport.extendedDimmingOwnsKey(level: lastNative, increase: true),
+               "the system keeps its brightness keys above the panel's extra range and this app steps inside it")
         suite.expect(BrightnessSupport.steppedKeyboardLightLevel(current: 0.5, direction: -1)
                 == 0.5 - BrightnessSupport.keyboardLightStep
                 && BrightnessSupport.steppedKeyboardLightLevel(current: 0.5, direction: 1)
