@@ -1987,6 +1987,20 @@ def main():
               "    func setSelectedZoomFocus(", "    private func applyDuringInteraction(",
               "    func beginPickingBlurArea(", "    func endPickingBlurArea("])
           + "}\n}\n")
+    write("RecorderTrimming.swift", "import AVFoundation\n"
+          + "extension RecorderTrimmingTests {\nfinal class Model: State {\n"
+          + "private var trimDrag: TrimDrag?\n"
+          + "".join(declaration(recorder, prefix) for prefix in [
+              "    var trim:", "    var currentTime:", "    private var playerDocument:",
+              "    private var keptRanges:", "    private func playerTime(",
+              "    private func followPlayer(", "    private func applyPlaybackEnd(",
+              "    private func movePlayhead(", "    private func show(",
+              "    private func startPendingSeek(", "    func play()", "    func pause()",
+              "    func seek(to", "    private struct TrimDrag", "    func dragTrim(",
+              "    func finishTrimming()", "    private func beginInteraction(",
+              "    private func applyDuringInteraction(", "    private func recordInteraction("])
+          + "var outputDuration: Double { document.outputDuration(duration: duration) }\n"
+          + "}\n}\n")
     write("NotchVolumeFeedback.swift", "import Foundation\nimport Combine\n"
           + "extension NotchVolumeFeedbackTests {\nfinal class Service: State {\n"
           + declaration(notch, "    private struct NativeVolumeKey {")

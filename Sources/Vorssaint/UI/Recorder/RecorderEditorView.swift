@@ -790,7 +790,6 @@ private struct PlayerSurface: NSViewRepresentable {
 /// second place to type numbers, because there does not need to be.
 private struct Filmstrip: View {
     @ObservedObject var model: RecorderEditorModel
-    private enum Handle { case start, end }
 
     private let handleWidth: CGFloat = 12
     private let coordinateSpace = "recorderFilmstrip"
@@ -935,15 +934,15 @@ private struct Filmstrip: View {
             .allowsHitTesting(false)
     }
 
-    private func drag(_ handle: Handle, width: CGFloat) -> some Gesture {
+    /// Measured from where the handle was picked up, not from the pointer:
+    /// a handle grabbed off its edge must not jump to it.
+    private func drag(_ edge: RecorderTimeline.Edge, width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named(coordinateSpace))
             .onChanged { value in
-                let time = seconds(at: value.location.x, width: width)
-                switch handle {
-                case .start: model.setTrimStart(time)
-                case .end: model.setTrimEnd(time)
-                }
+                guard width > 0 else { return }
+                model.dragTrim(edge, by: Double(value.translation.width / width) * model.duration)
             }
+            .onEnded { _ in model.finishTrimming() }
     }
 
     private func position(_ seconds: Double, width: CGFloat) -> CGFloat {
