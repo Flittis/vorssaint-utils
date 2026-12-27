@@ -107,6 +107,8 @@ enum BrightnessKeyRoutingTests {
         func scheduleKeyboardLightNotice() {}
         static func postSystemQuarterSteps(increase: Bool, count: Int) { forwardedSteps += count }
         func currentSystemBrightness(for id: UInt32, fallback: Double?) -> Double? { fallback }
+        var extendedPanelSteps = false
+        func ownsExtendedPanelStep(_ id: UInt32, increase: Bool) -> Bool { extendedPanelSteps && id == 1 }
         func setBrightness(_ value: Double, for id: UInt32, showOSD: Bool, smooth: Bool) { steps += 1 }
         func step(_ id: UInt32, method: Method, delta: Double, showOSD: Bool) { steps += 1 }
         func applyKeyStep(_ press: BrightnessSupport.BrightnessKeyEvent, to id: UInt32, method: Method) {
@@ -153,6 +155,14 @@ enum BrightnessKeyRoutingTests {
             suite.expect(press(native, repeated: true) && press(native, down: false)
                          && native.steps == 1,
                          "\(kind): returning to the built-in display cannot leak a handled repeat or release")
+
+            let dimming = service()
+            suite.expect(!press(dimming, increase: false) && !press(dimming, down: false, increase: false),
+                         "\(kind): the panel's brightness keys stay with macOS above its extra dimming")
+            dimming.extendedPanelSteps = true
+            suite.expect(press(dimming, increase: false) && press(dimming, down: false, increase: false)
+                         && dimming.steps == 1,
+                         "\(kind): a press inside the panel's extra dimming is stepped here")
 
             let wake = service()
             NSScreen.current = 2

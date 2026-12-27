@@ -20,7 +20,8 @@ enum BrightnessReconnectTests {
         count = UInt32(ids.count)
         return .success
     }
-    static func isPanel(_ id: UInt32) -> UInt32 { 0 }
+    static var panels = Set<UInt32>()
+    static func isPanel(_ id: UInt32) -> UInt32 { panels.contains(id) ? 1 : 0 }
     static func isAsleep(_ id: UInt32) -> UInt32 { asleep.contains(id) ? 1 : 0 }
     enum BrightnessBridge {
         static let ddcAvailable = true
@@ -163,6 +164,7 @@ enum BrightnessReconnectTests {
         func refresh(force: Bool = false) { refreshes += 1 }
         func discardReplacedDisplay(_ id: UInt32) -> Bool { false }
         func syncKeyTap() {}
+        func syncPictureWatch() {}
         func refreshKeyboardLight() {}
         func publishDisplayNames(_ rows: [BrightnessDisplay], keys: [UInt32: String]) {
             displays = rows
@@ -205,7 +207,7 @@ enum BrightnessReconnectTests {
             service.workQueue.drain()
             DispatchQueue.main.drain()
         }
-        defer { online = [:]; system = [:]; asleep = []; NotchService.levels = [] }
+        defer { online = [:]; system = [:]; asleep = []; panels = []; NotchService.levels = [] }
 
         let inactiveDock = Service()
         inactive = [2]
@@ -584,6 +586,41 @@ enum BrightnessReconnectTests {
                      "evict gamma tables and their ownership together")
         scan(many, [1: a], [1: .dead])
         suite.expect(many.level(1) == 1, "an evicted curve cannot leave a dim for a reused ID")
+
+        // The built-in panel dims below the system's minimum the same way,
+        // without ever switching its backlight off or losing its picture.
+        let panel = Service()
+        let floors = BrightnessSupport.ExtendedDimmingFloors.builtInPanel
+        panels = [9]
+        system[9] = 0.5
+        scan(panel, [9: a])
+        suite.expect(panel.level(9) == 0.5 && panel.routes[9]?.extendedDimming == false
+                     && panel.displays.first?.canChooseDimming == true && panel.extendedDimmingPreferred.isEmpty,
+                     "the built-in panel keeps the system's scale until extra dimming is chosen")
+        panel.extended = [BrightnessSupport.builtInDimmingPath]
+        scan(panel, [9: a])
+        let halfway = BrightnessSupport.extendedDimmingLevel(hardware: 0.5, remembered: nil,
+                                                             pictureDimmed: false, floors: floors)
+        suite.expect(panel.level(9) == halfway && panel.routes[9]?.extendedDimming == true
+                     && panel.extendedDimmingPreferred == [9] && panel.dimmedDisplays.isEmpty,
+                     "choosing extra dimming rescales the panel's slider and leaves its picture alone")
+        move(panel, 9, 0)
+        suite.expect(system[9] == Float(floors.hardware) && panel.gamma[9] == Float(floors.picture)
+                     && panel.dimmedDisplays == [9],
+                     "the bottom of the panel's slider rests the backlight on its floor and keeps a tenth of the picture")
+        scan(panel, [9: a])
+        suite.expect(panel.level(9) == 0 && panel.gamma[9] == Float(floors.picture),
+                     "a rebuild keeps the panel's dimmed picture and the level behind it")
+        system[9] = 0.5
+        scan(panel, [9: a])
+        suite.expect(panel.level(9) == halfway && panel.gamma[9] == 1 && panel.dimmedDisplays.isEmpty,
+                     "a backlight the system raised takes the slider and gives the picture back")
+        move(panel, 9, 0.125)
+        panel.extended = []
+        scan(panel, [9: a])
+        suite.expect(panel.gamma[9] == 1 && panel.routes[9]?.extendedDimming == false
+                     && panel.level(9) == floors.hardware,
+                     "turning extra dimming off hands the panel back to the system with its picture restored")
 
         var memory = BrightnessSupport.BacklightMemory()
         for id in UInt32(1)...20 {

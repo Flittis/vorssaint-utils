@@ -378,12 +378,17 @@ struct SoftwareDimmingButton: View {
     private var softwareChosen: Bool { service.softwareDimmingPreferred.contains(display.id) }
     private var chosen: Bool { extendedChosen || softwareChosen }
     private var usesExtendedDimming: Bool {
-        !softwareChosen && (extendedChosen || (display.method == .ddc && display.readable))
+        !softwareChosen && (extendedChosen || display.isBuiltIn
+                            || (display.method == .ddc && display.readable))
     }
 
     private var offered: Bool {
-        guard display.isActive, !display.isBuiltIn, display.canChooseDimming else { return false }
+        guard display.isActive, display.canChooseDimming else { return false }
         if chosen { return true }
+        // The built-in panel has one choice, dimming below the system's
+        // minimum. It is wanted at night and on the spot, so the compact
+        // panel offers it too instead of leaving it to Settings.
+        if display.isBuiltIn { return display.method == .system }
         guard display.method == .ddc else { return false }
         // The panel keeps only the write-only way out; extra dimming is
         // offered in Settings and joins the panel once it is on.
