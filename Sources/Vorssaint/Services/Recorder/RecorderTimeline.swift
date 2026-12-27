@@ -187,6 +187,29 @@ enum RecorderTimeline {
         return nil
     }
 
+    /// The moment of the recording a playhead asked to sit at `source` really
+    /// sits at: that one when it is kept, otherwise the closest that is. Never
+    /// the very end, which is where the first frame thrown away begins.
+    static func nearestKept(to source: Double,
+                            in ranges: [ClosedRange<Double>],
+                            frameRate: Int) -> Double {
+        guard let last = ranges.last else { return max(0, source) }
+        let lastFrame = max(last.lowerBound, last.upperBound - 1 / Double(max(1, frameRate)))
+        let wanted = min(source, lastFrame)
+        if ranges.contains(where: { $0.contains(wanted) }) { return wanted }
+        let edges = ranges.flatMap { [$0.lowerBound, min($0.upperBound, lastFrame)] }
+        return edges.min { abs($0 - wanted) < abs($1 - wanted) } ?? wanted
+    }
+
+    /// A dragged moment put on the frame it falls in, so a trim keeps whole
+    /// frames. The end of the recording rarely lands on that grid, and is
+    /// kept as it is rather than losing its last frame.
+    static func snappedToFrame(_ seconds: Double, frameRate: Int, duration: Double) -> Double {
+        let rate = Double(max(1, frameRate))
+        guard seconds < duration - 0.5 / rate else { return duration }
+        return min(duration, max(0, (seconds * rate).rounded() / rate))
+    }
+
     // MARK: - Evaluating
 
     /// How far into a lean-in the picture is at a moment of the recording,

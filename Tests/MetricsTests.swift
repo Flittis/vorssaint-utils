@@ -132,6 +132,7 @@ struct MetricsTests {
                 RecorderFastGIFWriterTests.run(suite)
                 RecorderFeatureTests.run(suite)
                 RecorderZoomAimingTests.run(suite)
+                RecorderTrimmingTests.run(suite)
                 RecorderExportSpeedTests.run(suite)
                 RecorderExportEncoderTests.run(suite)
                 RecorderExportPresetTests.run(suite)

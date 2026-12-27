@@ -50,7 +50,8 @@ enum RecorderZoomAimingTests {
         func persist() {}
         func rebuildComposition() {}
         func applyAudioMix() {}
-        func seek(to seconds: Double) {}
+        func trimDidChange() {}
+        func finishTrimming() {}
     }
 
     static func run(_ suite: TestSuite) {

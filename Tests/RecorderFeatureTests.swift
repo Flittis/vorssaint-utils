@@ -959,6 +959,18 @@ enum RecorderFeatureTests {
             suite.expect(abs((back ?? -99) - step) < 0.01,
                    "the recording clock and the video clock are inverses of each other")
         }
+        suite.expect(RecorderTimeline.nearestKept(to: 3, in: kept, frameRate: 10) == 3
+                && RecorderTimeline.nearestKept(to: 5.5, in: kept, frameRate: 10) == 5
+                && RecorderTimeline.nearestKept(to: 7.5, in: kept, frameRate: 10) == 8,
+               "a playhead keeps its moment, or takes the closest edge of the cut it was in")
+        let trimmed = RecorderTimeline.keptRanges(trim: .init(start: 2, end: 12), cuts: oneCut)
+        suite.expect(RecorderTimeline.nearestKept(to: 0, in: trimmed, frameRate: 10) == 2
+                && abs(RecorderTimeline.nearestKept(to: 20, in: trimmed, frameRate: 10) - 11.9) < 0.0001,
+               "a playhead outside the trim waits on its first or last kept frame")
+        suite.expect(abs(RecorderTimeline.snappedToFrame(1.234, frameRate: 60, duration: 20) - 74.0 / 60) < 0.0001
+                && RecorderTimeline.snappedToFrame(-1, frameRate: 60, duration: 20) == 0
+                && RecorderTimeline.snappedToFrame(3.017, frameRate: 60, duration: 3.02) == 3.02,
+               "a dragged trim lands on a whole frame and can still reach the very end")
         suite.expect(RecorderTimeline.normalized(cuts: [RecorderTimeline.Cut(start: 2, end: 6),
                                                   RecorderTimeline.Cut(start: 5, end: 9)],
                                            duration: 20)

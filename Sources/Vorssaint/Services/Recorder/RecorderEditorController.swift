@@ -34,7 +34,10 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     let player: AVPlayer
 
     @Published private(set) var duration: Double = 0
-    @Published private(set) var currentTime: Double = 0
+    /// Where the playhead is in the RECORDING, which is what the timeline
+    /// draws. Trimming and cutting move the finished video's clock under it,
+    /// so this is the one that is kept.
+    @Published private(set) var sourceTime: Double = 0
     @Published private(set) var isPlaying = false
     @Published private(set) var thumbnails: [CGImage] = []
     @Published private(set) var isExporting = false
@@ -67,7 +70,14 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     private var compositionTask: Task<Void, Never>?
     private lazy var sourceAsset = AVURLAsset(url: take.videoURL)
     /// How long the finished video is, which is what the transport shows.
-    @Published private(set) var outputDuration: Double = 0
+    var outputDuration: Double { document.outputDuration(duration: duration) }
+    /// The same playhead on the finished video's clock.
+    var currentTime: Double {
+        RecorderTimeline.outputTime(forSource: sourceTime,
+                                    trim: trim,
+                                    cuts: RecorderTimeline.normalized(cuts: document.cuts,
+                                                                      duration: duration)) ?? 0
+    }
     private(set) var sourceSize: CGSize = .zero
     private var sourceFrameRate = 60
     private var audioTrackIDs: [RecorderAudioSource: CMPersistentTrackID] = [:]
@@ -153,13 +163,20 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         }
     }
 
-    /// What the player actually plays: the kept stretches, joined. Building it
-    /// is what makes a piece cut out of the middle genuinely absent while
-    /// scrubbing instead of skipped over by a player pretending.
+    /// What the player actually plays: the recording with its cuts taken out.
+    /// Building it is what makes a piece cut out of the middle genuinely
+    /// absent while scrubbing instead of skipped over by a player pretending.
+    ///
+    /// The trim is NOT baked in. A handle being dragged has to show frames
+    /// from both sides of where it was, and replacing what the player holds on
+    /// every movement showed none of them; this way a trim is only a seek.
     func rebuildComposition() {
         compositionTask?.cancel()
         guard duration > 0 else { return }
-        let ranges = document.keptRanges(duration: duration)
+        // Off anything just cut out; the picture follows once the new item is in.
+        sourceTime = RecorderTimeline.nearestKept(to: sourceTime, in: keptRanges,
+                                                  frameRate: sourceFrameRate)
+        let ranges = playerDocument.keptRanges(duration: duration)
         let asset = sourceAsset
         compositionTask = Task { @MainActor [weak self] in
             guard let result = await RecorderComposition.build(from: asset,
@@ -173,7 +190,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                                                          document: self.document)
             self.player.replaceCurrentItem(with: item)
             self.player.isMuted = false
-            self.outputDuration = CMTimeGetSeconds(result.duration)
+            self.resetSeeks()
+            self.applyPlaybackEnd()
+            self.movePlayhead(to: self.sourceTime)
             self.rebuildPreview()
         }
     }
@@ -229,87 +248,192 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 1.0 / 30, preferredTimescale: 600),
             queue: .main) { [weak self] time in
-                guard let self else { return }
-                // The player runs on the FINISHED video's clock; the strip,
-                // the lane and everything else run on the recording's. One
-                // conversion, in one place.
-                self.currentTime = CMTimeGetSeconds(time)
-                if self.isPlaying, self.currentTime >= self.outputDuration - 0.02 {
+                // Standing still, the playhead is wherever it was put. The
+                // player only has a say while it is the one moving it.
+                guard let self, self.isPlaying, !self.isSeeking else { return }
+                self.followPlayer(at: time)
+                if self.currentTime >= self.outputDuration - self.endTolerance {
                     self.pause()
-                    self.seekOutput(to: 0)
+                    self.movePlayhead(to: self.trim.start)
                 }
             }
     }
 
-    /// Where the playhead is in the RECORDING, which is what the timeline draws.
-    var sourceTime: Double {
-        RecorderTimeline.sourceTime(forOutput: currentTime,
-                                    trim: document.trim(duration: duration),
-                                    cuts: RecorderTimeline.normalized(cuts: document.cuts,
-                                                                      duration: duration))
+    /// The document the player's item is built from: everything but the trim.
+    private var playerDocument: RecorderEditDocument {
+        var untrimmed = document
+        untrimmed.trimStart = 0
+        untrimmed.trimEnd = duration
+        return untrimmed
     }
 
-    private func seekOutput(to seconds: Double) {
-        let clamped = max(0, min(seconds, max(0, outputDuration)))
-        currentTime = clamped
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600),
-                    toleranceBefore: .zero,
-                    toleranceAfter: .zero)
+    private var keptRanges: [ClosedRange<Double>] {
+        document.keptRanges(duration: duration)
+    }
+
+    /// The playhead rests on the last frame rather than after it, so the end
+    /// is a frame early.
+    private var endTolerance: Double { 1.5 / Double(max(1, sourceFrameRate)) }
+
+    /// The player's clock runs over the recording without its cuts. These are
+    /// the only two places that translate it.
+    private func playerTime(forSource seconds: Double) -> CMTime {
+        let untrimmed = playerDocument
+        let output = RecorderTimeline.outputTime(
+            forSource: seconds,
+            trim: untrimmed.trim(duration: duration),
+            cuts: RecorderTimeline.normalized(cuts: document.cuts, duration: duration)) ?? 0
+        // Rounded to a tick: a frame's own time cut short belongs to the
+        // frame before it.
+        return CMTime(value: CMTimeValue((output * 600).rounded()), timescale: 600)
+    }
+
+    private func followPlayer(at time: CMTime) {
+        let source = RecorderTimeline.sourceTime(
+            forOutput: CMTimeGetSeconds(time),
+            trim: playerDocument.trim(duration: duration),
+            cuts: RecorderTimeline.normalized(cuts: document.cuts, duration: duration))
+        sourceTime = RecorderTimeline.nearestKept(to: source, in: keptRanges,
+                                                  frameRate: sourceFrameRate)
+    }
+
+    /// Playback stops where the trim does.
+    private func applyPlaybackEnd() {
+        guard let item = player.currentItem else { return }
+        guard trimDrag == nil, let end = keptRanges.last?.upperBound, end < duration else {
+            item.forwardPlaybackEndTime = .invalid
+            return
+        }
+        item.forwardPlaybackEndTime = playerTime(forSource: end)
+    }
+
+    private func movePlayhead(to seconds: Double) {
+        sourceTime = RecorderTimeline.nearestKept(to: seconds, in: keptRanges,
+                                                  frameRate: sourceFrameRate)
+        show(sourceTime)
+    }
+
+    // MARK: Seeking
+
+    private var isSeeking = false
+    private var pendingSeek: CMTime?
+    private var seekGeneration = 0
+
+    /// Puts a frame on the stage without moving the playhead. One seek at a
+    /// time, then the latest one asked for: a new seek cancels the one before
+    /// it, so sending one per mouse movement left the picture standing still
+    /// until the mouse did.
+    private func show(_ source: Double) {
+        pendingSeek = playerTime(forSource: source)
+        if !isSeeking { startPendingSeek() }
+    }
+
+    private func startPendingSeek() {
+        guard let target = pendingSeek else { return }
+        pendingSeek = nil
+        isSeeking = true
+        let generation = seekGeneration
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.seekGeneration == generation else { return }
+                self.isSeeking = false
+                self.startPendingSeek()
+            }
+        }
+    }
+
+    /// A replaced item takes its seeks with it.
+    private func resetSeeks() {
+        seekGeneration += 1
+        isSeeking = false
+        pendingSeek = nil
     }
 
     func togglePlay() {
         isPlaying ? pause() : play()
     }
 
-    /// The playhead is already on the FINISHED video's clock, and so is the
-    /// composition the player holds: the trim is baked into it. So the only
-    /// thing play has to catch is a playhead sitting at the very end, which
-    /// would otherwise play nothing.
+    /// The only thing play has to catch is a playhead sitting at the very end,
+    /// which would otherwise play nothing.
     func play() {
-        if outputDuration > 0, currentTime >= outputDuration - 0.05 {
-            seekOutput(to: 0)
+        finishTrimming()
+        if outputDuration > 0, currentTime >= outputDuration - max(0.05, endTolerance) {
+            movePlayhead(to: trim.start)
         }
         player.play()
         isPlaying = true
     }
 
     func pause() {
+        let wasPlaying = isPlaying
         player.pause()
         isPlaying = false
+        if wasPlaying, !isSeeking { followPlayer(at: player.currentTime()) }
     }
 
     /// Takes a moment of the RECORDING. A moment that was cut out lands on
     /// the nearest one that still exists, so the playhead can never sit in a
     /// place the video does not have.
     func seek(to seconds: Double) {
-        let trim = document.trim(duration: duration)
-        let cuts = RecorderTimeline.normalized(cuts: document.cuts, duration: duration)
-        if let output = RecorderTimeline.outputTime(forSource: seconds, trim: trim, cuts: cuts) {
-            seekOutput(to: output)
-            return
+        finishTrimming()
+        movePlayhead(to: seconds)
+    }
+
+    // MARK: - Trimming
+
+    private struct TrimDrag {
+        let trim: RecorderSupport.Trim
+        /// Where the playhead stood. The trim may push it along, and it comes
+        /// back if the handle does.
+        let playhead: Double
+    }
+
+    private var trimDrag: TrimDrag?
+
+    /// Moves one end of the trim by `offset` seconds from where the drag found
+    /// it. The stage shows the frame that end now keeps, while the playhead
+    /// stays where it was unless the trim runs over it.
+    func dragTrim(_ edge: RecorderTimeline.Edge, by offset: Double) {
+        guard duration > 0 else { return }
+        if trimDrag == nil {
+            // A press that has not moved yet is not an edit.
+            guard offset != 0 else { return }
+            pause()
+            beginInteraction()
+            trimDrag = TrimDrag(trim: trim, playhead: sourceTime)
+            applyPlaybackEnd()
         }
-        let ranges = RecorderTimeline.keptRanges(trim: trim, cuts: cuts)
-        guard let nearest = ranges.min(by: {
-            abs($0.lowerBound - seconds) < abs($1.lowerBound - seconds)
-        }) else { return }
-        seek(to: nearest.lowerBound)
+        guard let drag = trimDrag else { return }
+        func snapped(_ seconds: Double) -> Double {
+            RecorderTimeline.snappedToFrame(seconds, frameRate: sourceFrameRate, duration: duration)
+        }
+        // The dragged end stops short of the other one, never pushes it.
+        let span = min(RecorderSupport.minimumTrimSeconds, duration)
+        var next = document
+        switch edge {
+        case .start:
+            next.trimStart = max(0, min(snapped(drag.trim.start + offset), drag.trim.end - span))
+            next.trimEnd = drag.trim.end
+        case .end:
+            next.trimStart = drag.trim.start
+            next.trimEnd = min(duration, max(snapped(drag.trim.end + offset), drag.trim.start + span))
+        }
+        applyDuringInteraction(next.sanitized(duration: duration))
+        let ranges = keptRanges
+        sourceTime = RecorderTimeline.nearestKept(to: drag.playhead, in: ranges,
+                                                  frameRate: sourceFrameRate)
+        show(RecorderTimeline.nearestKept(to: edge == .start ? trim.start : trim.end,
+                                          in: ranges, frameRate: sourceFrameRate))
     }
 
-    // MARK: - Editing
-
-    func setTrimStart(_ seconds: Double) {
-        var next = document
-        next.trimStart = seconds
-        next.trimEnd = document.trimEnd == 0 ? duration : document.trimEnd
-        document = next.sanitized(duration: duration)
-        seek(to: trim.start)
-    }
-
-    func setTrimEnd(_ seconds: Double) {
-        var next = document
-        next.trimEnd = seconds
-        document = next.sanitized(duration: duration)
-        seek(to: max(trim.start, trim.end - 0.05))
+    /// The handle was let go: one undo entry, and the stage goes back to the
+    /// playhead.
+    func finishTrimming() {
+        guard trimDrag != nil else { return }
+        trimDrag = nil
+        recordInteraction()
+        applyPlaybackEnd()
+        show(sourceTime)
     }
 
     func toggleSound() {
@@ -371,9 +495,12 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         undoStack.append(previous)
         redoStack.removeAll()
         persist()
-        if previous.affectsTiming(document) {
+        if previous.cuts != document.cuts {
             rebuildComposition()
-        } else if previous.affectsAudio(document) {
+            return
+        }
+        if previous.affectsTiming(document) { trimDidChange() }
+        if previous.affectsAudio(document) {
             applyAudioMix()
         } else if previous.affectsPicture(document) {
             rebuildPreview()
@@ -388,7 +515,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         // While an area is being drawn the stage shows the recording as
         // captured; whatever changed meanwhile is drawn when the drawing ends.
         guard duration > 0, sourceSize.width > 0, !isPickingBlurArea, !isAimingZoom else { return }
-        let document = document
+        let document = playerDocument
         let track = pointerTrack
         let sourceSize = sourceSize
         let frameRate = sourceFrameRate
@@ -424,12 +551,14 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func undo() {
+        finishTrimming()
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(document)
         apply(previous)
     }
 
     func redo() {
+        finishTrimming()
         guard let next = redoStack.popLast() else { return }
         undoStack.append(document)
         apply(next)
@@ -442,14 +571,26 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         suppressUndo = false
         player.isMuted = false
         persist()
-        if previous.affectsTiming(next) {
+        if previous.cuts != next.cuts {
             rebuildComposition()
-        } else if previous.affectsAudio(next) {
+            return
+        }
+        if previous.affectsTiming(next) { trimDidChange() }
+        if previous.affectsAudio(next) {
             applyAudioMix()
         } else if previous.affectsPicture(next) {
             rebuildPreview()
         }
-        seek(to: trim.start)
+    }
+
+    /// A trim changed other than by its handles. The playhead keeps its place
+    /// unless that place is gone.
+    private func trimDidChange() {
+        applyPlaybackEnd()
+        if RecorderTimeline.nearestKept(to: sourceTime, in: keptRanges,
+                                        frameRate: sourceFrameRate) != sourceTime {
+            movePlayhead(to: sourceTime)
+        }
     }
 
     func applyLook(_ look: RecorderEditDocument.Look) {
@@ -680,8 +821,8 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         applyDuringInteraction(next)
         cutSelection = nil
         commitZoomEdit()
+        sourceTime = range.lowerBound
         rebuildComposition()
-        seek(to: range.lowerBound)
     }
 
     /// Puts back the cut a seam belongs to, for whoever cut one piece too many.
@@ -920,13 +1061,19 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// End of a drag: one undo entry for the whole thing, one save, one
     /// rebuild of the preview.
     func commitZoomEdit() {
-        guard let snapshot = interactionSnapshot else { return }
+        if recordInteraction() { rebuildPreview() }
+    }
+
+    /// False when the interaction left everything as it found it.
+    @discardableResult
+    private func recordInteraction() -> Bool {
+        guard let snapshot = interactionSnapshot else { return false }
         interactionSnapshot = nil
-        guard snapshot != document else { return }
+        guard snapshot != document else { return false }
         undoStack.append(snapshot)
         redoStack.removeAll()
         persist()
-        rebuildPreview()
+        return true
     }
 
     // MARK: - Lanes
